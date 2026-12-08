@@ -1,0 +1,542 @@
+---
+name: App publish
+
+# Reusable workflow: builds and publishes the app of a product repository with
+# the composable actions of home-assistant/builder 2026.09.0, when the version
+# in <app>/config.yaml is not in the registry yet. Called by the product's
+# publish.yml (after CI passed for a push to main, or by hand from main).
+#
+# Images (`image:` in config.yaml is the multi-arch name, e.g.
+# ghcr.io/linumiq/app-linumiq-tunnel):
+#   <prefix>/<arch>-<name>:<version> and :latest   one per architecture of config.yaml
+#   <prefix>/<name>:<version> and :latest           the multi-arch manifest
+# all signed with cosign (keyless, GitHub OIDC) unless `cosign: false`. The
+# signatures name this workflow as the identity:
+#   https://github.com/LinumIQ/ha-shared/.github/workflows/app-publish.yml@<commit>
+#
+# A published version is never pushed again:
+#   - Every package gets `skip-existing: <version>`, always (the one exception
+#     is the `complete` input, below). The builder then checks with the
+#     write token whether <image>:<version> exists: if it does, the image is
+#     rebuilt but nothing is pushed (neither <version> nor latest); if the
+#     builder cannot tell, the job fails.
+#   - The build and manifest jobs first read the version on main again and
+#     stop before anything is logged in or pushed if main names another
+#     version now ("Re-run failed jobs" of an old run does not run `info`
+#     again), so `latest` never moves back.
+#   - Before that, `info` asks the registry itself (with `packages: read`, so
+#     it also sees the private packages this repository created):
+#       * the commit's version is not the version on main any more (a newer
+#         commit superseded it: a late run, a re-run, a dispatch with an old
+#         ref): nothing is published, so `latest` never moves back;
+#       * the manifest <name>:<version> exists: nothing is built;
+#       * some per-architecture images of the version exist but the manifest
+#         does not (a run that failed half-way): the job fails and says how
+#         to go on - re-run the failed jobs of the run that built them
+#         (possible while main still names that version), dispatch with
+#         `complete: true`, or raise the version - so that images of two
+#         commits are never joined without asking;
+#       * otherwise everything is built and pushed.
+#   - `complete: true` (only by hand): every package that is not present
+#     (absent, or shown to neither token) gets an empty skip-existing and is
+#     pushed without the builder's own check; a present one keeps the
+#     version. That publishes the missing parts of a version the registry
+#     holds partly, and is the way through a first publication when the
+#     builder's check cannot tell whether a new package exists.
+#   - Runs only for refs/heads/main and a commit on main; a pull request
+#     never calls it. The caller's concurrency group runs one publication
+#     at a time; of several waiting runs only the newest stays, and the
+#     checks above make a run that waited harmless.
+#
+# The caller grants `contents: read`, `packages: write` and `id-token: write`
+# (cosign) to the calling job. The packages are created by the product
+# repository's GITHUB_TOKEN; the builder labels them with
+# org.opencontainers.image.source = the product repository, which links them
+# to it. A new package is private until an organisation owner makes it
+# public, and the Supervisor pulls anonymously.
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: The app folder (config.yaml with name, version, description, arch, image, url; Dockerfile).
+        required: true
+        type: string
+      ref:
+        description: The commit to build (default the triggering commit); it must be on main.
+        required: false
+        type: string
+        default: ""
+      complete:
+        description: >-
+          Push every package of the version that is not present without the
+          builder's own check: completes a version the registry holds partly,
+          and is the way through a first publication.
+        required: false
+        type: boolean
+        default: false
+      cosign:
+        description: Sign the per-arch images and the manifest with cosign.
+        required: false
+        type: boolean
+        default: true
+      cosign-identity:
+        description: >-
+          Certificate identity (regular expression) the builder expects on
+          the signed cache image <arch image>:latest: images signed in a
+          reusable workflow carry the called workflow as identity.
+        required: false
+        type: string
+        default: '^https://github\.com/LinumIQ/ha-shared/\.github/workflows/app-publish\.yml@.+$'
+      vendor:
+        description: org.opencontainers.image.vendor
+        required: false
+        type: string
+        default: "LinumIQ"
+      authors:
+        description: org.opencontainers.image.authors
+        required: false
+        type: string
+        default: "LinumIQ <opensource@linumiq.com>"
+      licenses:
+        description: org.opencontainers.image.licenses
+        required: false
+        type: string
+        default: "Apache-2.0"
+    outputs:
+      version:
+        description: The app version of config.yaml.
+        value: ${{ jobs.info.outputs.version }}
+      published:
+        description: >-
+          'true' if this run went on to the build (the builder skips each image
+          that exists), 'false' if it stopped before (published, or superseded).
+        value: ${{ jobs.info.outputs.publish }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  info:
+    name: Version and registry state
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      sha: ${{ steps.ref.outputs.sha }}
+      version: ${{ steps.normalize.outputs.version }}
+      name: ${{ steps.normalize.outputs.name }}
+      description: ${{ steps.normalize.outputs.description }}
+      url: ${{ steps.normalize.outputs.url }}
+      documentation: ${{ steps.normalize.outputs.documentation }}
+      image_name: ${{ steps.normalize.outputs.image_name }}
+      registry_prefix: ${{ steps.normalize.outputs.registry_prefix }}
+      architectures: ${{ steps.info.outputs.architectures }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      publish: ${{ steps.registry.outputs.publish }}
+      arch_skip_existing: ${{ steps.registry.outputs.arch_skip_existing }}
+      manifest_skip_existing: ${{ steps.registry.outputs.manifest_skip_existing }}
+    steps:
+      - name: Only main publishes
+        id: ref
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          INPUT_REF: ${{ inputs.ref }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [[ "${EVENT}" == pull_request* || "${REF}" != refs/heads/main ]]; then
+            echo "::error::app-publish runs for refs/heads/main only (event ${EVENT}, ref ${REF})"
+            exit 1
+          fi
+          sha="${INPUT_REF:-${SHA}}"
+          if [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::ref must be a full commit id, got '${sha}'"
+            exit 1
+          fi
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.ref.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # fetch-depth 0 fetched every branch: origin/main is the branch as it is now.
+      - name: The commit is on main
+        env:
+          SHA: ${{ steps.ref.outputs.sha }}
+        run: |
+          if ! git merge-base --is-ancestor "${SHA}" refs/remotes/origin/main; then
+            echo "::error::${SHA} is not on main"
+            exit 1
+          fi
+
+      - name: Read config.yaml
+        id: info
+        uses: home-assistant/actions/helpers/info@07f46fd2e19967768b5fd3000f91f857452b767c # 2026.11.0
+        with:
+          path: "./${{ inputs.app }}"
+
+      - name: Decode and check the values
+        id: normalize
+        env:
+          IMAGE: ${{ steps.info.outputs.image }}
+          VERSION: ${{ steps.info.outputs.version }}
+          NAME: ${{ steps.info.outputs.name }}
+          DESCRIPTION: ${{ steps.info.outputs.description }}
+          URL: ${{ steps.info.outputs.url }}
+          APP: ${{ inputs.app }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          image="$(jq -r '. // empty' <<<"${IMAGE}")"
+          version="$(jq -r . <<<"${VERSION}")"
+          url="$(jq -r '. // empty' <<<"${URL}")"
+          if [[ ! "${image}" =~ ^ghcr\.io/[a-z0-9._-]+/[a-z0-9._-]+$ ]]; then
+            echo "::error::config.yaml image must be a multi-arch GHCR name without {arch}, got '${image}'"
+            exit 1
+          fi
+          # The characters of an image tag (no "+"), at most 128.
+          if [[ ! "${version}" =~ ^[0-9A-Za-z][0-9A-Za-z._-]{0,127}$ || "${version}" == latest ]]; then
+            echo "::error::config.yaml version is not usable as an image tag: '${version}'"
+            exit 1
+          fi
+          {
+            echo "image_name=${image##*/}"
+            echo "registry_prefix=${image%/*}"
+            echo "version=${version}"
+            echo "name=$(jq -r . <<<"${NAME}")"
+            echo "description=$(jq -r . <<<"${DESCRIPTION}")"
+            echo "url=${url}"
+            echo "documentation=https://github.com/${REPOSITORY}/blob/main/${APP}/DOCS.md"
+          } >> "${GITHUB_OUTPUT}"
+
+      # The version in <app>/config.yaml on main as it is now (read the way
+      # helpers/info reads it), for the "superseded" decision below.
+      - name: The version on main now
+        id: main
+        env:
+          APP: ${{ inputs.app }}
+        run: |
+          version="$(git show "refs/remotes/origin/main:${APP}/config.yaml" \
+            | yq e -N -M '.version' -o=json -I=0 - | jq -r .)"
+          if [[ -z "${version}" || "${version}" == null ]]; then
+            echo "::error::no version in ${APP}/config.yaml on main"
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Prepare the build matrix
+        id: matrix
+        # yamllint disable-line rule:line-length
+        uses: home-assistant/builder/actions/prepare-multi-arch-matrix@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+        with:
+          architectures: ${{ steps.info.outputs.architectures }}
+          image-name: ${{ steps.normalize.outputs.image_name }}
+          registry-prefix: ${{ steps.normalize.outputs.registry_prefix }}
+
+      # The publication decision; scripts/tests/test-publish-decision.sh runs
+      # this script with a fake curl. A package's state comes from HEAD of
+      # manifests/<version> with a pull token for it, requested with the job's
+      # token (`packages: read`: it sees the private packages this repository
+      # created; credentials reach curl on stdin, never in argv):
+      #   200 present, 404 absent, 401/403: asked again anonymously -
+      #   200 present, 404 absent (a public package without the tag),
+      #   401/403 refused (shown to neither token); any other answer, at any
+      #   point, fails the job rather than risk an overwrite.
+      # Then (the first that applies):
+      #   superseded (version != main's)  publish=false, nothing asked
+      #   manifest present                publish=false
+      #   an arch image present, no
+      #   manifest, complete false        fail, naming the images and the ways out
+      #   otherwise                       publish=true; skip-existing = version for
+      #                                   every package, except with complete true
+      #                                   an empty one for each package that is not
+      #                                   present (absent or refused)
+      - name: Decide what to publish
+        id: registry
+        env:
+          APP: ${{ inputs.app }}
+          VERSION: ${{ steps.normalize.outputs.version }}
+          MAIN_VERSION: ${{ steps.main.outputs.version }}
+          IMAGE_NAME: ${{ steps.normalize.outputs.image_name }}
+          REGISTRY_PREFIX: ${{ steps.normalize.outputs.registry_prefix }}
+          ARCHITECTURES: ${{ steps.info.outputs.architectures }}
+          COMPLETE: ${{ inputs.complete }}
+          REGISTRY_USER: ${{ github.repository_owner }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          nothing() {
+            {
+              echo "publish=false"
+              echo "arch_skip_existing={}"
+              echo "manifest_skip_existing=${VERSION}"
+            } >> "${GITHUB_OUTPUT}"
+          }
+          if [[ "${VERSION}" != "${MAIN_VERSION}" ]]; then
+            echo "::notice::Nothing published: this commit's ${APP}/config.yaml names ${VERSION}," \
+              "main names ${MAIN_VERSION} now (a newer commit superseded this one; its run publishes)."
+            nothing
+            exit 0
+          fi
+          accept="application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json"
+          accept="${accept},application/vnd.docker.distribution.manifest.list.v2+json"
+          accept="${accept},application/vnd.docker.distribution.manifest.v2+json"
+          # head_manifest <auth|anon> <repository below ghcr.io>: HTTP status of
+          # HEAD manifests/<version>, or the token endpoint's status when it
+          # issues no token.
+          head_manifest() {
+            local cfg="" body status token
+            [[ "$1" == auth ]] && cfg="user = \"${REGISTRY_USER}:${REGISTRY_TOKEN}\""
+            body="$(mktemp)"
+            status="$(printf '%s\n' "${cfg}" | curl -sS -o "${body}" -w '%{http_code}' --max-time 30 \
+              --config - "https://ghcr.io/token?service=ghcr.io&scope=repository:$2:pull")" || status=000
+            token="$(jq -r '.token // empty' "${body}" 2>/dev/null || true)"
+            rm -f "${body}"
+            if [[ "${status}" != 200 || -z "${token}" ]]; then
+              echo "${status}"
+              return
+            fi
+            curl -sS -o /dev/null -I -w '%{http_code}' --max-time 30 -H "Accept: ${accept}" \
+              -H @<(printf 'Authorization: Bearer %s\n' "${token}") \
+              "https://ghcr.io/v2/$2/manifests/${VERSION}" || true
+          }
+          # state <repository below ghcr.io>: present | absent | refused
+          state() {
+            local code
+            code="$(head_manifest auth "$1")"
+            case "${code}" in
+              200) echo present; return ;;
+              404) echo absent; return ;;
+              401 | 403) code="$(head_manifest anon "$1")" ;;
+              *) echo "::error::cannot tell whether ghcr.io/$1:${VERSION} exists (registry answered ${code})" >&2
+                 return 1 ;;
+            esac
+            case "${code}" in
+              200) echo present ;;
+              404) echo absent ;;
+              401 | 403) echo refused ;;
+              *) echo "::error::cannot tell whether ghcr.io/$1:${VERSION} exists (registry answered ${code})" >&2
+                 return 1 ;;
+            esac
+          }
+          prefix="${REGISTRY_PREFIX#ghcr.io/}"
+          manifest="$(state "${prefix}/${IMAGE_NAME}")"
+          echo "ghcr.io/${prefix}/${IMAGE_NAME}:${VERSION}: ${manifest}"
+          if [[ "${manifest}" == present ]]; then
+            echo "::notice::ghcr.io/${prefix}/${IMAGE_NAME}:${VERSION} is published already; nothing is built."
+            nothing
+            exit 0
+          fi
+          declare -A states=()
+          present=()
+          for arch in $(jq -r '.[]' <<<"${ARCHITECTURES}"); do
+            states["${arch}"]="$(state "${prefix}/${arch}-${IMAGE_NAME}")"
+            echo "ghcr.io/${prefix}/${arch}-${IMAGE_NAME}:${VERSION}: ${states[${arch}]}"
+            [[ "${states[${arch}]}" != present ]] || present+=("ghcr.io/${prefix}/${arch}-${IMAGE_NAME}:${VERSION}")
+          done
+          if (( ${#present[@]} > 0 )) && [[ "${COMPLETE}" != true ]]; then
+            echo "::error::${VERSION} is published partly: ${present[*]} exist(s), the manifest" \
+              "ghcr.io/${prefix}/${IMAGE_NAME}:${VERSION} does not. Re-run the failed jobs of the run that" \
+              "built them (possible while main still names ${VERSION}), or run this workflow by hand with" \
+              "complete: true to add the missing parts from this commit, or raise the version."
+            exit 1
+          fi
+          skips='{}'
+          for arch in $(jq -r '.[]' <<<"${ARCHITECTURES}"); do
+            skip="${VERSION}"
+            [[ "${COMPLETE}" != true || "${states[${arch}]}" == present ]] || skip=""
+            skips="$(jq -c --arg a "${arch}" --arg s "${skip}" '. + {($a): $s}' <<<"${skips}")"
+          done
+          # The manifest is not present here (present ended the step above).
+          manifest_skip="${VERSION}"
+          [[ "${COMPLETE}" != true ]] || manifest_skip=""
+          echo "::notice::Publishing ${VERSION} (skip-existing per architecture: ${skips}," \
+            "manifest: '${manifest_skip}'; complete: ${COMPLETE})"
+          {
+            echo "publish=true"
+            echo "arch_skip_existing=${skips}"
+            echo "manifest_skip_existing=${manifest_skip}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build and push (${{ matrix.arch }})
+    needs: info
+    if: needs.info.outputs.publish == 'true'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.info.outputs.matrix) }}
+    steps:
+      # Repeated where the pushing happens, before anything is logged in or
+      # pushed: "Re-run failed jobs" runs this job again but not `info`, so a
+      # run must not push its version (and `latest`) once main has moved on.
+      # Reads <app>/config.yaml on main as it is now (anonymous shallow
+      # fetch: the product repository is public) with a strict reading of its
+      # top-level `version:` line (the arm64 runners have no yq); a file it
+      # cannot read that way fails the job. scripts/tests/
+      # test-publish-decision.sh runs this script; the build and manifest
+      # jobs carry the same one.
+      - name: Main still names this version
+        id: main-now
+        env:
+          APP: ${{ inputs.app }}
+          VERSION: ${{ needs.info.outputs.version }}
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          repo="$(mktemp -d)"
+          git init -q "${repo}"
+          if ! GIT_TERMINAL_PROMPT=0 git -C "${repo}" -c credential.helper= fetch -q --depth=1 --no-tags \
+            "${REPOSITORY_URL}" refs/heads/main; then
+            echo "::error::cannot read main of ${REPOSITORY_URL} anonymously: nothing is pushed"
+            exit 1
+          fi
+          if ! config="$(git -C "${repo}" show "FETCH_HEAD:${APP}/config.yaml")"; then
+            echo "::error::main has no ${APP}/config.yaml: nothing is pushed"
+            exit 1
+          fi
+          q="'"
+          re="^version:[[:space:]]*(\"([^\"\\\\]*)\"|${q}([^${q}]*)${q}|([^[:space:]#\"${q}]+))[[:space:]]*(#.*)?\$"
+          found=0
+          version=""
+          while IFS= read -r line; do
+            [[ "${line}" =~ ^version[[:space:]]*: ]] || continue
+            found=$((found + 1))
+            if [[ "${line}" =~ ${re} ]]; then
+              version="${BASH_REMATCH[2]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+            fi
+          done <<<"${config}"
+          if ((found != 1)) || [[ -z "${version}" ]]; then
+            echo "::error::${APP}/config.yaml on main has no single plain top-level version: line: nothing is pushed"
+            exit 1
+          fi
+          if [[ "${version}" != "${VERSION}" ]]; then
+            echo "::error::main names ${APP} ${version} now, this run publishes ${VERSION}: nothing is pushed" \
+              "(a re-run of an older run? The run for ${version} publishes that version)."
+            exit 1
+          fi
+          echo "main still names ${APP} ${VERSION}."
+
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.info.outputs.sha }}
+          persist-credentials: false
+
+      # Labels: the builder adds io.hass.arch, io.hass.version and
+      # org.opencontainers.image.{created,source,version}; the rest is set
+      # here (the legacy builder's io.hass.* labels and what build.yaml
+      # carried); a --label wins over the Dockerfile's LABEL. Build
+      # arguments: the builder passes BUILD_ARCH and BUILD_VERSION, the
+      # Dockerfile carries the base image (BUILD_FROM default).
+      # cosign-identity: used by the builder only to verify the cache image
+      # <arch image>:latest before it is used as a build cache.
+      - name: Build and push
+        uses: home-assistant/builder/actions/build-image@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+        with:
+          arch: ${{ matrix.arch }}
+          container-registry-password: ${{ github.token }}
+          context: "./${{ inputs.app }}"
+          image: ${{ matrix.image }}
+          image-tags: |
+            ${{ needs.info.outputs.version }}
+            latest
+          labels: |
+            io.hass.type=app
+            io.hass.name=${{ needs.info.outputs.name }}
+            io.hass.description=${{ needs.info.outputs.description }}
+            io.hass.url=${{ needs.info.outputs.url }}
+            org.opencontainers.image.title=${{ needs.info.outputs.name }}
+            org.opencontainers.image.description=${{ needs.info.outputs.description }}
+            org.opencontainers.image.vendor=${{ inputs.vendor }}
+            org.opencontainers.image.authors=${{ inputs.authors }}
+            org.opencontainers.image.licenses=${{ inputs.licenses }}
+            org.opencontainers.image.url=${{ needs.info.outputs.url }}
+            org.opencontainers.image.documentation=${{ needs.info.outputs.documentation }}
+            org.opencontainers.image.revision=${{ needs.info.outputs.sha }}
+          push: "true"
+          cosign: ${{ inputs.cosign }}
+          cosign-identity: ${{ inputs.cosign-identity }}
+          skip-existing: ${{ fromJSON(needs.info.outputs.arch_skip_existing)[matrix.arch] }}
+          version: ${{ needs.info.outputs.version }}
+
+  manifest:
+    name: Publish the multi-arch manifest
+    needs: [info, build]
+    if: needs.info.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      id-token: write
+    steps:
+      # The same step as in the build job (see there).
+      - name: Main still names this version
+        id: main-now
+        env:
+          APP: ${{ inputs.app }}
+          VERSION: ${{ needs.info.outputs.version }}
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          repo="$(mktemp -d)"
+          git init -q "${repo}"
+          if ! GIT_TERMINAL_PROMPT=0 git -C "${repo}" -c credential.helper= fetch -q --depth=1 --no-tags \
+            "${REPOSITORY_URL}" refs/heads/main; then
+            echo "::error::cannot read main of ${REPOSITORY_URL} anonymously: nothing is pushed"
+            exit 1
+          fi
+          if ! config="$(git -C "${repo}" show "FETCH_HEAD:${APP}/config.yaml")"; then
+            echo "::error::main has no ${APP}/config.yaml: nothing is pushed"
+            exit 1
+          fi
+          q="'"
+          re="^version:[[:space:]]*(\"([^\"\\\\]*)\"|${q}([^${q}]*)${q}|([^[:space:]#\"${q}]+))[[:space:]]*(#.*)?\$"
+          found=0
+          version=""
+          while IFS= read -r line; do
+            [[ "${line}" =~ ^version[[:space:]]*: ]] || continue
+            found=$((found + 1))
+            if [[ "${line}" =~ ${re} ]]; then
+              version="${BASH_REMATCH[2]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+            fi
+          done <<<"${config}"
+          if ((found != 1)) || [[ -z "${version}" ]]; then
+            echo "::error::${APP}/config.yaml on main has no single plain top-level version: line: nothing is pushed"
+            exit 1
+          fi
+          if [[ "${version}" != "${VERSION}" ]]; then
+            echo "::error::main names ${APP} ${version} now, this run publishes ${VERSION}: nothing is pushed" \
+              "(a re-run of an older run? The run for ${version} publishes that version)."
+            exit 1
+          fi
+          echo "main still names ${APP} ${VERSION}."
+
+      - name: Publish the manifest
+        # yamllint disable-line rule:line-length
+        uses: home-assistant/builder/actions/publish-multi-arch-manifest@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+        with:
+          architectures: ${{ needs.info.outputs.architectures }}
+          container-registry-password: ${{ github.token }}
+          image-name: ${{ needs.info.outputs.image_name }}
+          image-tags: |
+            ${{ needs.info.outputs.version }}
+            latest
+          registry-prefix: ${{ needs.info.outputs.registry_prefix }}
+          cosign: ${{ inputs.cosign }}
+          skip-existing: ${{ needs.info.outputs.manifest_skip_existing }}
+
+      - name: Summary
+        env:
+          IMAGE: ${{ needs.info.outputs.registry_prefix }}/${{ needs.info.outputs.image_name }}
+          VERSION: ${{ needs.info.outputs.version }}
+        run: |
+          echo "Published ${IMAGE}:${VERSION} (and :latest)." >> "${GITHUB_STEP_SUMMARY}"
+          echo "A new package is private until an organisation owner makes it public." >> "${GITHUB_STEP_SUMMARY}"

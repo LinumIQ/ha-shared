@@ -1,0 +1,27 @@
+# The same ruff settings as the product repositories' pyproject.toml, so that
+# the shared core passes there unchanged once it is copied in.
+target-version = "py314"
+
+[lint]
+select = [
+  "ASYNC", "B", "BLE", "C4", "D", "E", "F", "FLY", "G", "I", "LOG", "N", "PERF",
+  "PGH", "PIE", "PL", "PT", "PTH", "RET", "RSE", "RUF", "S", "SIM", "T20", "TID",
+  "TRY", "UP", "W",
+]
+ignore = [
+  "D202",    # a blank line after a function docstring is ruff format's choice
+  "D203",    # conflicts with D211
+  "D213",    # conflicts with D212
+  "E501",    # line length is ruff format's job; the GENERATED header of a copy is longer
+  "PLR0911", # complexity limits as in Home Assistant Core
+  "PLR0912",
+  "PLR0913",
+  "PLR0915",
+  "TRY003",  # an exception may carry a message
+]
+
+[lint.isort]
+combine-as-imports = true
+force-sort-within-sections = true
+known-first-party = ["custom_components", "homeassistant", "pytest_homeassistant"]
+split-on-trailing-comma = false

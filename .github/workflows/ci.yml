@@ -1,0 +1,206 @@
+---
+name: CI
+
+# This repository's own checks. The product repositories run the reusable
+# workflows (app-ci.yml, app-publish.yml, integration-ci.yml) at a pinned
+# commit; a change here reaches them only when they move their pin.
+#
+#   yamllint    every YAML file (.yamllint)
+#   shellcheck  scripts/ (the flags the product repositories use)
+#   actionlint  every workflow, the reusable ones included (with shellcheck
+#               on the run: blocks)
+#   python      every tracked Python file compiles (app/, integration/,
+#               ui/); the tests of app/integration_api.py
+#   ruff        integration/ (the companion core) with integration/ruff.toml,
+#               lint and format, at the products' ruff version; its tests
+#               are the products' suites (README "integration/")
+#   tools       the self-tests of scripts/sync.sh, of
+#               scripts/check-workflow-refs.sh (with the runner's yq) and of
+#               app-publish.yml's publication steps, against fixtures, a fake
+#               curl and a local git repository (scripts/tests/
+#               test-sync-shared.sh tests the products' scripts/sync-shared.sh:
+#               app-ci.yml runs it in each product)
+#   brand       the committed PNGs equal a fresh render, the integration
+#               brand folders pass hassfest's brand image rules, the colour
+#               census
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  yamllint:
+    name: YAMLLint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run YAMLLint
+        uses: frenck/action-yamllint@34b4bbcaeabedcfefad6adea8c5bbc42af0e2d47 # v1.5.0
+        with:
+          strict: true
+
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run ShellCheck
+        uses: ludeeus/action-shellcheck@00cae500b08a931fb5698e11e79bfbd38e612a38 # 2.0.0
+        env:
+          SHELLCHECK_OPTS: -e SC1008,SC1083,SC1091,SC2016 -s bash
+        with:
+          version: v0.11.0
+          ignore_paths: ".git"
+
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The release binary, checked against the SHA-256 of
+      # actionlint_1.7.12_checksums.txt (rhysd/actionlint release v1.7.12).
+      # The runner's shellcheck checks the run: blocks.
+      - name: Run actionlint 1.7.12
+        env:
+          VERSION: "1.7.12"
+          SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          dir="$(mktemp -d)"
+          tarball="actionlint_${VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "${dir}/${tarball}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/${tarball}"
+          echo "${SHA256}  ${dir}/${tarball}" | sha256sum --check --strict
+          tar -xzf "${dir}/${tarball}" -C "${dir}" actionlint
+          "${dir}/actionlint" -color
+
+  python:
+    name: Python (compile + app/tests)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The apps' image Python (base 21.0.11 = Alpine 3.24) and Home
+      # Assistant Core both run 3.14.
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Compile
+        run: git ls-files -z -- '*.py' | xargs -0 --no-run-if-empty python -m py_compile
+
+      # app/integration_api.py: standard library only, no dependencies.
+      - name: Tests of app/integration_api.py
+        run: python -m unittest discover -s app/tests -v
+
+  ruff:
+    name: Ruff (integration/)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install ruff
+        run: python -m pip install --disable-pip-version-check --require-hashes -r scripts/requirements-ruff.txt
+
+      - name: Ruff
+        run: |
+          ruff check --no-cache --config integration/ruff.toml --output-format=github integration
+          ruff format --no-cache --config integration/ruff.toml --check integration
+
+  tools:
+    name: Tool self-tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: scripts/sync.sh
+        run: bash scripts/tests/test-sync.sh
+
+      - name: scripts/check-workflow-refs.sh
+        run: |
+          yq --version
+          bash scripts/tests/test-workflow-refs.sh
+
+      - name: The publication steps of app-publish.yml
+        run: bash scripts/tests/test-publish-decision.sh
+
+  brand:
+    name: Brand images (render check + colour census)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # sharp 0.35.5 needs Node >= 20.9; resvg-js 2.6.2 and sharp ship
+      # prebuilt binaries, so no install scripts are needed.
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      # Every PNG below brand/<product>/app/ and brand/<product>/integration/
+      # must equal a fresh render of the SVG sources (pinned resvg-js), the
+      # integration folders must pass the brand image rules of hassfest
+      # (sizes, aspect ratios, trimmed edges: a BRAND_IMAGES warning fails the
+      # catalog check), and every visible pixel must be Anchor Blue, Spark
+      # Orange or a blend of the two. logo.mjs --check stays a local step (it
+      # needs the Roboto download and the product checkouts).
+      - name: Render check and colour census
+        working-directory: brand
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node render.mjs --check
+          node render.mjs --census

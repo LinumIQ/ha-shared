@@ -1,0 +1,23 @@
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Backups & local notes that should not ship
+*.bak
+.nocommit
+
+# Local state
+.vscode/*.log
+
+# Coredumps, Python and tool caches that should never ship
+core.*
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Node dependencies of the brand render tools (brand/package.json) and of
+# the UI maintainer tools (ui/package.json; ui/.gitignore lists the rest)
+node_modules/

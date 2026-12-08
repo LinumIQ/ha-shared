@@ -1,0 +1,112 @@
+#!/usr/bin/env node
+// Builds brand/<product>/logo.svg (500x200) from brand/<product>/icon.svg and the app name
+// (exactly `name:` of <app folder>/config.yaml in the product repository) set in Roboto Bold and
+// converted to outlines, so rendering never depends on an installed font. See README.md.
+//
+//   node logo.mjs --font /path/to/Roboto-Bold.ttf           write every logo.svg
+//   node logo.mjs --font /path/to/Roboto-Bold.ttf --check   fail if a committed logo.svg differs
+//
+// The name check reads <repos>/<repository>/<product>/config.yaml, where <repos> is the
+// directory holding the product checkouts next to this one (default: the parent folder of
+// this ha-shared checkout, when it holds the products' checkouts side by side). Options:
+//   --repos <dir>       another directory holding the product checkouts
+//   --no-name-check     skip the comparison (when no product checkout is at hand)
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import opentype from 'opentype.js';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const SHARED = resolve(HERE, '..');
+// Roboto-Bold.ttf from roboto-unhinted.zip of github.com/googlefonts/roboto-2 release v2.138
+const FONT_SHA256 = '2ca2b3bfc2c2d43fa8f2b7227982d735fd537ecf113a4c56cc2d292bcc3106c8';
+const FONT_LABEL = 'Roboto Bold 2.138';
+const BLUE = '#0883DA';
+
+// Layout (500x200 canvas): the ring is 140 px high (icon scale 140/240), 30 px from the left
+// edge and vertically centred; the name starts 28 px right of the ring, 48 px Roboto Bold.
+// A line may be at most 272 px wide (30 px right margin); longer names break into two lines.
+const W = 500, H = 200, RING = 140, MARGIN = 30, GAP = 28, SIZE = 48, LEADING = 56;
+const SCALE = RING / 240; // the ring spans 8..248 of the 256 icon viewBox
+const MAX_LINE = W - (MARGIN + RING + GAP) - MARGIN;
+// product = brand folder = app folder; repository = the product's checkout directory name
+const LOGOS = [
+  { product: 'linumiq-tunnel', repository: 'ha-linumiq-tunnel', lines: ['LinumIQ', 'Tunnel'] }, // one line: 333 px
+  { product: 'caddy-mtls', repository: 'ha-caddy-mtls', lines: ['Caddy mTLS', 'Proxy'] }, // one line: 407 px
+];
+
+const args = process.argv.slice(2);
+const check = args.includes('--check');
+const nameCheck = !args.includes('--no-name-check');
+const opt = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+const fontPath = opt('--font');
+const repos = resolve(opt('--repos') ?? join(SHARED, '..'));
+if (!fontPath) {
+  console.error('usage: node logo.mjs --font /path/to/Roboto-Bold.ttf [--check] [--repos <dir> | --no-name-check]');
+  process.exit(2);
+}
+const fontBuf = readFileSync(fontPath);
+const sha = createHash('sha256').update(fontBuf).digest('hex');
+if (sha !== FONT_SHA256) {
+  console.error(`font sha256 ${sha} does not match the pinned ${FONT_SHA256} (${FONT_LABEL})`);
+  process.exit(2);
+}
+const font = opentype.parse(fontBuf.buffer.slice(fontBuf.byteOffset, fontBuf.byteOffset + fontBuf.byteLength));
+const capHeight = (font.tables.os2.sCapHeight / font.unitsPerEm) * SIZE;
+const r = (n) => Math.round(n * 100) / 100;
+
+function appName({ product, repository }) {
+  const config = join(repos, repository, product, 'config.yaml');
+  if (!existsSync(config)) throw new Error(`${config} not found: give --repos <dir> or --no-name-check`);
+  const m = readFileSync(config, 'utf8').match(/^name:\s*"([^"]+)"/m);
+  if (!m) throw new Error(`${config}: no quoted name:`);
+  return m[1];
+}
+
+function build(logo) {
+  const { product, lines } = logo;
+  const text = lines.join(' ');
+  if (nameCheck) {
+    const name = appName(logo);
+    if (text !== name) throw new Error(`${product}: logo text "${text}" != config.yaml name "${name}"`);
+  }
+  for (const line of lines) {
+    const bb = font.getPath(line, 0, 0, SIZE).getBoundingBox();
+    if (bb.x2 - bb.x1 > MAX_LINE) throw new Error(`${product}: "${line}" is ${r(bb.x2 - bb.x1)} px wide, at most ${MAX_LINE} px fit`);
+  }
+  const icon = readFileSync(join(HERE, product, 'icon.svg'), 'utf8');
+  const inner = icon.replace(/^\s*<svg[^>]*>\n/, '').replace(/<\/svg>\s*$/, '').trimEnd()
+    .split('\n').map((l) => `  ${l}`).join('\n');
+  const textX = MARGIN + RING + GAP;
+  // centre the block between the cap top of the first line and the baseline of the last
+  const firstBaseline = H / 2 - (capHeight + (lines.length - 1) * LEADING) / 2 + capHeight;
+  const d = lines.map((line, i) => {
+    const inkLeft = font.getPath(line, 0, 0, SIZE).getBoundingBox().x1; // align the ink, not the side bearing
+    return font.getPath(line, textX - inkLeft, firstBaseline + i * LEADING, SIZE).toPathData(2);
+  }).join('');
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">
+  <!-- generated by brand/logo.mjs from icon.svg; edit icon.svg or logo.mjs, not this file -->
+  <g transform="translate(${r(MARGIN - 8 * SCALE)} ${r(H / 2 - 128 * SCALE)}) scale(${Math.round(SCALE * 1e5) / 1e5})">
+${inner}
+  </g>
+  <!-- "${text}": ${FONT_LABEL}, ${SIZE} px, converted to outlines -->
+  <path fill="${BLUE}" d="${d}"/>
+</svg>
+`;
+}
+
+let failed = false;
+for (const logo of LOGOS) {
+  const out = join(HERE, logo.product, 'logo.svg');
+  const svg = build(logo);
+  if (check) {
+    let cur = '';
+    try { cur = readFileSync(out, 'utf8'); } catch { /* missing */ }
+    if (cur !== svg) { console.error(`DIFFERS  ${logo.product}/logo.svg`); failed = true; } else console.log(`ok       ${logo.product}/logo.svg`);
+  } else {
+    writeFileSync(out, svg);
+    console.log(`wrote    ${logo.product}/logo.svg (${svg.length} bytes)`);
+  }
+}
+process.exit(failed ? 1 : 0);

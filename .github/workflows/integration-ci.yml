@@ -1,0 +1,188 @@
+---
+name: Integration CI
+
+# Reusable workflow: the checks of the integration in a product repository
+# (custom_components/<domain>/, tests/, pyproject.toml), called from the
+# product's ci.yml. hassfest and the HACS action are deliberately NOT here:
+# they run from the product's own .github/workflows/validate.yml, where the
+# hacs/default reviewers look for them.
+#
+#   ruff     ruff check and ruff format --check of custom_components/ and
+#            tests/, with the ruff that tests/requirements.txt pins (hashes)
+#   pytest   once per Home Assistant line: tests/requirements.txt (the
+#            current release) and, when it exists, tests/requirements-min.txt
+#            (the oldest release the integration supports), each installed
+#            with --require-hashes; the job name says which release
+#   version  custom_components/ holds exactly the folder <domain>, its
+#            manifest.json names that domain, and on a tag v* the tag is
+#            v<manifest version> (the integration is released by a GitHub
+#            release with that tag)
+#
+# The caller grants `contents: read`; nothing here writes.
+
+on:
+  workflow_call:
+    inputs:
+      domain:
+        description: The integration's domain (the folder below custom_components/).
+        required: true
+        type: string
+      python-version:
+        description: Python for the tests (the version Home Assistant Core runs on).
+        required: false
+        type: string
+        default: "3.14"
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  info:
+    name: Home Assistant lines
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.lines.outputs.matrix }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Requirements files and their Home Assistant release
+        id: lines
+        run: |
+          [[ -f tests/requirements.txt ]] || { echo "::error::tests/requirements.txt is missing"; exit 1; }
+          entries='[]'
+          for file in tests/requirements.txt tests/requirements-min.txt; do
+            [[ -f "${file}" ]] || continue
+            ha="$(sed -n 's/^homeassistant==\([^ \\]*\).*/\1/p' "${file}")"
+            if [[ -z "${ha}" ]]; then
+              echo "::error file=${file}::no homeassistant==<version> line"
+              exit 1
+            fi
+            line="current"
+            [[ "${file}" != tests/requirements-min.txt ]] || line="oldest supported"
+            echo "${file}: Home Assistant ${ha} (${line})"
+            entries="$(jq -c --arg file "${file}" --arg ha "${ha}" --arg line "${line}" \
+              '. + [{requirements: $file, ha: $ha, line: $line}]' <<<"${entries}")"
+          done
+          echo "matrix={\"include\":${entries}}" >> "${GITHUB_OUTPUT}"
+
+  ruff:
+    name: Ruff
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      # The ruff entry of tests/requirements.txt (version and hashes) alone:
+      # the version a developer runs, without installing Home Assistant.
+      - name: Install ruff as tests/requirements.txt pins it
+        run: |
+          pin="$(mktemp)"
+          awk '/^ruff==/ { on = 1 } on { print } on && !/\\$/ { exit }' tests/requirements.txt >"${pin}"
+          if [[ ! -s "${pin}" ]]; then
+            echo "::error file=tests/requirements.txt::no ruff pin: add ruff to tests/requirements.in and compile again"
+            exit 1
+          fi
+          python -m pip install --disable-pip-version-check --require-hashes --no-deps -r "${pin}"
+          ruff --version
+
+      - name: Ruff check
+        run: ruff check --output-format=github custom_components tests
+
+      - name: Ruff format
+        run: ruff format --check custom_components tests
+
+  pytest:
+    name: Pytest (Home Assistant ${{ matrix.ha }}, ${{ matrix.line }})
+    needs: info
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.info.outputs.matrix) }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      # The same pins a developer installs (compiled with hashes), so CI and
+      # the local run agree.
+      - name: Install ${{ matrix.requirements }}
+        env:
+          REQUIREMENTS: ${{ matrix.requirements }}
+        run: python -m pip install --disable-pip-version-check --require-hashes -r "${REQUIREMENTS}"
+
+      - name: Pytest
+        run: python -m pytest tests
+
+  version:
+    name: Manifest and release tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the manifest and the tag
+        env:
+          DOMAIN: ${{ inputs.domain }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          status=0
+          folders="$(find custom_components -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)"
+          if [[ "${folders}" != "${DOMAIN}" ]]; then
+            echo "::error::custom_components/ must hold exactly one folder, ${DOMAIN}; found: ${folders//$'\n'/ }"
+            status=1
+          fi
+          manifest="custom_components/${DOMAIN}/manifest.json"
+          if ! jq -e . "${manifest}" >/dev/null; then
+            echo "::error file=${manifest}::not readable as JSON"
+            exit 1
+          fi
+          domain="$(jq -r '.domain // empty' "${manifest}")"
+          version="$(jq -r '.version // empty' "${manifest}")"
+          if [[ "${domain}" != "${DOMAIN}" ]]; then
+            echo "::error file=${manifest}::domain is '${domain}', not '${DOMAIN}'"
+            status=1
+          fi
+          if [[ -z "${version}" ]]; then
+            echo "::error file=${manifest}::version is missing"
+            status=1
+          fi
+          echo "manifest: domain ${domain}, version ${version}"
+          if [[ "${REF_TYPE}" == tag && "${REF_NAME}" == v* ]]; then
+            if [[ "${REF_NAME}" != "v${version}" ]]; then
+              echo "::error file=${manifest}::tag ${REF_NAME} is not v${version}, the version in manifest.json"
+              status=1
+            else
+              echo "tag ${REF_NAME} matches the manifest"
+            fi
+          fi
+          exit "${status}"

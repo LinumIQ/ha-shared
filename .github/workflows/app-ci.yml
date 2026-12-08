@@ -1,0 +1,318 @@
+---
+name: App CI
+
+# Reusable workflow: every check of the app in a product repository
+# (LinumIQ/ha-linumiq-tunnel, LinumIQ/ha-caddy-mtls), called from the
+# product's ci.yml. It carries over all ten jobs of ha-apps' lint.yml for one
+# app: Hadolint, ShellCheck, YAMLLint, the shared copies (the old "Shared UI
+# in sync" and the brand PNGs, which are copies now), the app linter, Python
+# (compile + unit tests with the pinned panel dependencies) and the image
+# (build for every architecture of config.yaml, then the caller's image tests
+# on amd64).
+#
+# The caller grants `contents: read`; nothing here writes or pushes. Security:
+# no default token permissions, every action pinned by commit SHA, checkout
+# without persisted credentials, and input values reach shell code only
+# through `env:`.
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: The app folder (config.yaml, Dockerfile, rootfs/, tests/unit/, requirements.txt).
+        required: true
+        type: string
+      unit-tests-env:
+        description: >-
+          Environment of the unit tests on the runner, one NAME=value per line
+          (for example a switch that turns a missing panel dependency into a failure).
+        required: false
+        type: string
+        default: ""
+      image-tests:
+        description: >-
+          Bash commands run on the amd64 runner after the image build, in the
+          repository root, with IMAGE set to the tag of the built image (unit
+          tests inside the image, smoke tests, the AppArmor smoke test).
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  info:
+    name: App information
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      version: ${{ steps.normalize.outputs.version }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # name, version (a string), slug, description and arch must be set;
+      # the values come back JSON-encoded.
+      - name: Read config.yaml
+        id: info
+        uses: home-assistant/actions/helpers/info@07f46fd2e19967768b5fd3000f91f857452b767c # 2026.11.0
+        with:
+          path: "./${{ inputs.app }}"
+
+      - name: Decode the version
+        id: normalize
+        env:
+          VERSION: ${{ steps.info.outputs.version }}
+        run: echo "version=$(jq -r . <<<"${VERSION}")" >> "${GITHUB_OUTPUT}"
+
+      # amd64 on ubuntu-24.04, aarch64 on ubuntu-24.04-arm (native, no QEMU),
+      # the same matrix app-publish.yml builds.
+      - name: Prepare the build matrix
+        id: matrix
+        # yamllint disable-line rule:line-length
+        uses: home-assistant/builder/actions/prepare-multi-arch-matrix@7412f0023ea9b6e58e8bb5059f1660f51376f49a # 2026.09.0
+        with:
+          architectures: ${{ steps.info.outputs.architectures }}
+          image-name: ${{ inputs.app }}-test
+
+  hadolint:
+    name: Hadolint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # hadolint 2.15.1 (the action's image), e.g. DL3025: JSON (exec) form
+      # for CMD / ENTRYPOINT / HEALTHCHECK.
+      - name: Run Hadolint
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: ${{ inputs.app }}/Dockerfile
+
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Every shell script of the repository: *.sh (scripts/sync-shared.sh,
+      # the test scripts, helper libraries) and - via additional_files - the
+      # s6 `run`/`finish` scripts. Those have no extension, are mode 644 in
+      # git and use the `with-contenv bashio` / `execlineb` shebangs, so the
+      # action's own shebang detection skips them.
+      - name: Run ShellCheck
+        uses: ludeeus/action-shellcheck@00cae500b08a931fb5698e11e79bfbd38e612a38 # 2.0.0
+        env:
+          # SC1008: bashio / execlineb shebangs are not recognised (-s bash
+          #         parses every file as bash)
+          # SC1083: s6 'finish' scripts are execlineb ('foreground { ... }')
+          # SC1091: sourced files use absolute /etc/... paths
+          # SC2016: jq programs intentionally use single quotes
+          SHELLCHECK_OPTS: -e SC1008,SC1083,SC1091,SC2016 -s bash
+        with:
+          version: v0.11.0
+          ignore_paths: ".git"
+          additional_files: "run finish"
+
+  yamllint:
+    name: YAMLLint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Reads the repository's .yamllint.
+      - name: Run YAMLLint
+        uses: frenck/action-yamllint@34b4bbcaeabedcfefad6adea8c5bbc42af0e2d47 # v1.5.0
+        with:
+          strict: true
+
+  shared:
+    name: Shared files in sync
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The copies of LinumIQ/ha-shared files (panel UI, the app's icon.png,
+      # logo.png and panel mark, integration_api.py, the integration's brand
+      # images and companion package) must equal what the commit pinned in
+      # shared.lock produces, and every reference to another repository's
+      # workflow must be LinumIQ/ha-shared at that commit. The script checks
+      # that the commit is on ha-shared's main and downloads it from GitHub
+      # (no credentials).
+      - name: Check the copies and the pins
+        run: bash scripts/sync-shared.sh --check
+
+      # ha-shared at the pin (--check verified that it is on ha-shared's
+      # main) for the structural check and the self-test of
+      # scripts/sync-shared.sh (fixtures only, no network).
+      - name: Read the pin
+        id: pin
+        run: |
+          sha="$(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' shared.lock | head -n 1 | tr -d '[:space:]')"
+          [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::shared.lock holds no commit"; exit 1; }
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check out LinumIQ/ha-shared at the pin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: LinumIQ/ha-shared
+          ref: ${{ steps.pin.outputs.sha }}
+          path: .ha-shared-at-pin
+          persist-credentials: false
+
+      # --check reads the workflow files as text; this reads them as GitHub
+      # does (yq, aliases resolved), so that no escape, block scalar or
+      # alias hides a reference: every job-level `uses` must be ./... or
+      # LinumIQ/ha-shared/.github/workflows/<file>@<the pin>.
+      - name: Every workflow reference as GitHub reads it
+        env:
+          SHA: ${{ steps.pin.outputs.sha }}
+        run: bash .ha-shared-at-pin/scripts/check-workflow-refs.sh .github/workflows "${SHA}"
+
+      - name: Self-test of scripts/sync-shared.sh
+        run: bash .ha-shared-at-pin/scripts/tests/test-sync-shared.sh scripts/sync-shared.sh
+
+  app-linter:
+    name: App configuration
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # v2.21.3 knows the `app_config` map type (Supervisor 2026.07.1+) and
+      # the `supervisor_api_tcp` option.
+      - name: Run Home Assistant App Linter
+        uses: frenck/action-app-linter@479f4f053b96ed00a83ce2c7d8f858e22475aa98 # v2.21.3
+        with:
+          path: "./${{ inputs.app }}"
+
+  python:
+    name: Python (compile + unit tests)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Same CPython minor version as the app image (base 21.0.11 = Alpine
+      # 3.24: 3.14).
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      # Every tracked Python file of the app (panel, tests, test helpers).
+      - name: Compile
+        env:
+          APP: ${{ inputs.app }}
+        run: git ls-files -z -- "${APP}/*.py" | xargs -0 --no-run-if-empty python -m py_compile
+
+      # The panel's pinned, hash-checked dependencies (the requirements.txt
+      # the image installs), so that the tests that need them run here too.
+      - name: Install the panel dependencies
+        env:
+          APP: ${{ inputs.app }}
+        run: >-
+          python -m pip install --disable-pip-version-check --no-cache-dir
+          --require-hashes --only-binary=:all: -r "${APP}/requirements.txt"
+
+      # unittest discovery of <app>/tests/unit, verbose. A test skipped
+      # because something is "not installed" fails the job: with the
+      # dependencies installed, nothing may be skipped for that reason.
+      - name: Unit tests
+        env:
+          APP: ${{ inputs.app }}
+          UNIT_TESTS_ENV: ${{ inputs.unit-tests-env }}
+        run: |
+          env_args=()
+          while IFS= read -r line; do
+            [[ -n "${line}" ]] || continue
+            if [[ ! "${line}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+              echo "::error::unit-tests-env: not NAME=value: ${line}"
+              exit 1
+            fi
+            env_args+=("${line}")
+          done <<<"${UNIT_TESTS_ENV}"
+          env "${env_args[@]}" python - "${APP}/tests/unit" <<'PY'
+          import sys
+          import unittest
+
+          suite = unittest.defaultTestLoader.discover(sys.argv[1])
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          missing = [(t, why) for t, why in result.skipped if "not installed" in why.lower()]
+          for t, why in missing:
+              print(f"::error::{t} was skipped: {why}")
+          sys.exit(0 if result.wasSuccessful() and not missing else 1)
+          PY
+
+  image:
+    name: Image (${{ matrix.arch }})
+    needs: info
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.info.outputs.matrix) }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Dockerfile's own BUILD_FROM default and the two build arguments
+      # the builder actions and the Supervisor pass (no push; the image stays
+      # in the runner's engine). Also checks the pinned downloads and the
+      # hashes of the panel's Python dependencies.
+      - name: Build the image
+        env:
+          APP: ${{ inputs.app }}
+          ARCH: ${{ matrix.arch }}
+          IMAGE: ${{ inputs.app }}-test:${{ matrix.arch }}
+          VERSION: ${{ needs.info.outputs.version }}
+        run: >-
+          docker build
+          --build-arg "BUILD_ARCH=${ARCH}"
+          --build-arg "BUILD_VERSION=${VERSION}"
+          -t "${IMAGE}" "${APP}"
+
+      - name: Image tests
+        if: matrix.arch == 'amd64' && inputs.image-tests != ''
+        env:
+          IMAGE: ${{ inputs.app }}-test:${{ matrix.arch }}
+          IMAGE_TESTS: ${{ inputs.image-tests }}
+        run: bash -euo pipefail -c "${IMAGE_TESTS}"

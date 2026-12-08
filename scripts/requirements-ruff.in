@@ -1,0 +1,6 @@
+# ruff for the CI job "ruff" (integration/, with integration/ruff.toml): the
+# version the product repositories pin in tests/requirements.in, so the
+# shared core passes there unchanged. Compile:
+#   uv pip compile --universal --python-version 3.14 --generate-hashes \
+#     scripts/requirements-ruff.in -o scripts/requirements-ruff.txt
+ruff==0.17.6

@@ -1,0 +1,34 @@
+---
+# Keeps the SHA-pinned GitHub Actions (this repository's CI and the reusable
+# workflows the product repositories call) and the pinned npm tools of
+# brand/ and ui/ current. Each Actions pin carries a version comment that
+# Dependabot updates together with the SHA. A change to a reusable workflow
+# reaches a product repository only when it moves its pin
+# (scripts/sync-shared.sh --update there).
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "ci"
+
+  # resvg-js, sharp, opentype.js: the brand renders. A new version that
+  # renders differently fails `node render.mjs --check` (CI job "brand"):
+  # re-render, look at the images, commit them with the bump.
+  - package-ecosystem: "npm"
+    directory: "/brand"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "deps"
+
+  # sharp and playwright: the footer logo and the panel screenshots
+  # (maintainer tools, not part of any image).
+  - package-ecosystem: "npm"
+    directory: "/ui"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "deps"

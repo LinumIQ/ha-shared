@@ -1,0 +1,27 @@
+LinumIQ ha-shared (shared parts of the LinumIQ Home Assistant apps and
+integrations)
+Copyright 2026 LinumIQ
+
+This product includes software developed by the following third parties:
+
+Roboto (font: ui/static/fonts, copied into the apps' panels)
+Copyright 2011 The Roboto Project Authors
+Licensed under the SIL Open Font License, Version 1.1
+(ui/static/fonts/OFL-Roboto.txt)
+https://github.com/googlefonts/roboto-classic
+
+Inter (font: ui/static/fonts, copied into the apps' panels)
+Copyright (c) 2016 The Inter Project Authors
+Licensed under the SIL Open Font License, Version 1.1
+(ui/static/fonts/OFL-Inter.txt)
+https://github.com/rsms/inter
+
+Roboto Bold 2.138 (glyph outlines of the product names in the logos:
+brand/<product>/logo.svg and the PNGs rendered from it; the font file is
+not redistributed)
+Copyright 2011 Google Inc. All Rights Reserved.
+Licensed under the Apache License, Version 2.0
+https://github.com/googlefonts/roboto-2/releases/tag/v2.138
+
+The LinumIQ name and logo and the product icons and logos are trademarks of
+LinumIQ and are not covered by the Apache License of this repository.
