@@ -52,8 +52,13 @@ name: App publish
 # (cosign) to the calling job. The packages are created by the product
 # repository's GITHUB_TOKEN; the builder labels them with
 # org.opencontainers.image.source = the product repository, which links them
-# to it. A new package is private until an organisation owner makes it
-# public, and the Supervisor pulls anonymously.
+# to it. The Supervisor pulls anonymously: a package that a workflow of a
+# public repository creates was public at once when these packages were
+# first published (2026-12-08); after the first publication of a package
+# name, check an anonymous pull. That first publication also had the
+# registry refuse, once, the write that followed the creation of the
+# multi-arch package (the tag of the manifest, or its signature): the
+# products' AGENTS.md, "Releasing", say what to do then.
 
 on:
   workflow_call:
@@ -539,4 +544,3 @@ jobs:
           VERSION: ${{ needs.info.outputs.version }}
         run: |
           echo "Published ${IMAGE}:${VERSION} (and :latest)." >> "${GITHUB_STEP_SUMMARY}"
-          echo "A new package is private until an organisation owner makes it public." >> "${GITHUB_STEP_SUMMARY}"
