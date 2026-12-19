@@ -55,6 +55,67 @@ workflows of `.github/workflows/` at the same commit. So:
 - Everything is pinned exactly (npm versions without ranges, actions by SHA, font downloads
   by checksum). No secrets, real host names or addresses; examples use `home.example.com`.
 
+## The integrations' common part
+
+`integration/companion/` is copied into each product as
+`custom_components/<domain>/companion/`.
+
+| Module | What |
+|---|---|
+| `product.py` | `Product`, the description of one product; `OptionsLayout`, `OptionSection` and `OptionRule`, how Configure arranges the app's options; `HOSTNAME_PATTERN`, `EMAIL_PATTERN` |
+| `entry.py` | setting up and unloading the config entry with the product's platforms |
+| `flow.py` | the setup: adds the app repository, installs the app (and then switches on its **Show in sidebar**), asks for the product's start options, starts the app; with an app that was installed before, it connects to it and leaves its sidebar entry alone; offers Configure (`async_get_options_flow`) |
+| `options_flow.py` | Configure: the app's options, ports and start settings as one form, checked and saved through the Supervisor, then, when options or ports changed, a restart of the app |
+| `coordinator.py` | reads the app's state from the Supervisor (one `addon_info` call) and its status endpoint every 30 seconds |
+| `switch.py` | **App** (start, stop) and **Start on boot**, **Watchdog**, **Auto update**, **Show in sidebar** |
+| `entity.py`, `binary_sensor.py`, `sensor.py`, `payload.py` | the base entity, the entities every product has, reading the status payload |
+| `diagnostics.py` | the entry, the app's state and settings, the last status, without the token |
+| `supervisor.py` | every Supervisor call; `supervisor_message`, `options_message` / `scrub_options_message`; `APP_SETTINGS`, the switches of the app's page and their fields in the Supervisor's calls |
+| `const.py` | the shared constants (the status endpoint, the poll interval, the start and restart limits) |
+
+Where a product plugs in:
+
+- **`Product`** in its `const.py`. `panel_title` is required: the title of the app's sidebar
+  entry, equal to `panel_title` of the app's `config.yaml` (the setup's texts name it; the
+  products' `tests/test_translations.py` compares the two). `options_layout` is the product's
+  `OptionsLayout`; without one (the default, an empty layout) every option of the app appears
+  under **More settings** under its key.
+- **`switch.py`** in the product: `Platform.SWITCH` in its platforms and an
+  `async_setup_entry` that calls `async_add_switches(entry, async_add_entities)`.
+- **Configure** needs nothing in the product's `config_flow.py`: `async_get_options_flow` of
+  the shared flow is a classmethod that returns `CompanionOptionsFlow(cls.product)`, and Core
+  offers Configure because the method is overridden.
+- **Texts** in the product's `translations/en.json`: the lists `flow.ENTRY_TEXTS`
+  (`config.create_entry`), `switch.EXCEPTIONS` (`exceptions`) and `options_flow`'s
+  `ABORT_REASONS`, `ERRORS`, `PROGRESS_STEPS` and `STARTUP_SETTINGS` name the keys a product
+  must have; its tests compare them with the file.
+
+What the common part holds to, and why:
+
+- **No option value in a message or a log line.** The Supervisor answers refused options
+  with a message that ends in `. Got {...}`, the submitted set with its passwords; a start
+  answers stored options it refuses the same way. `supervisor_message`, which every
+  Supervisor message passes, cuts it before the values; every message from validating or
+  saving options also goes through `options_message` (or `scrub_options_message` for a
+  text), which removes the values of password options, before it reaches a dialog, an error
+  or a log line. An error that passes on the message of a start, a restart or an options
+  call is raised `from None`, so that no traceback prints the Supervisor's own error. The
+  app's options are never kept in the coordinator's data or in diagnostics.
+- **The switches are for administrators**, as the app's page is: a call whose context names
+  a user who is not an administrator is refused (`Unauthorized`); a call without a user (an
+  automation) is carried out. Configure is an integration's options flow, which Core opens
+  for administrators only.
+- **Configure stores nothing in the config entry.** The Supervisor holds every value; the
+  flow ends with the entry's own options, which leaves the entry as it is. The form is built
+  from the installed app's option schema, so any app version is served by any integration
+  version: options the layout does not know go to **More settings**, options the app lacks
+  are left out, hidden options are kept unchanged.
+- **The setup changes the sidebar only for an app it installs itself.** An app that was
+  installed before keeps the user's choice.
+- **Both Home Assistant lines.** Every call and model field used must exist in the oldest
+  supported release (`tests/requirements-min.txt` of the products) and the current one; both
+  products' suites run on both.
+
 ## Checks
 
 What `ci.yml` runs, and how to run it here:
