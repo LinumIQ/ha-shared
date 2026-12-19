@@ -15,8 +15,10 @@ workflows of `.github/workflows/` at the same commit. So:
 
 - a change here is rolled out by moving the pin in each product repository
   (`scripts/sync-shared.sh --update` there), which syncs the copies; then the product's own
-  release rules apply (an app change needs a new app version, an integration change a new
-  integration release);
+  release rules apply (a changed copy of either kind needs a new version of the product,
+  which is an app version and a GitHub release with the same number: a product has one
+  version number, and `integration-ci.yml` fails when `<app>/config.yaml` and the
+  integration's `manifest.json` name different versions);
 - develop against a product before pushing here: `HA_SHARED_DIR=<this checkout>
   scripts/sync-shared.sh` in the product uses this working tree as it is, and the product's
   tests then run against the change;
@@ -63,6 +65,7 @@ ruff check --config integration/ruff.toml integration      # the ruff of scripts
 ruff format --check --config integration/ruff.toml integration
 bash scripts/tests/test-sync.sh                            # sync.sh against fixtures
 bash scripts/tests/test-publish-decision.sh                # app-publish.yml's decision and main-now steps
+bash scripts/tests/test-integration-version.sh             # integration-ci.yml's version check (needs mikefarah/yq v4)
 bash scripts/tests/test-workflow-refs.sh                   # check-workflow-refs.sh (needs mikefarah/yq v4)
 bash scripts/tests/test-sync-shared.sh ../ha-linumiq-tunnel/scripts/sync-shared.sh \
     ../ha-caddy-mtls/scripts/sync-shared.sh                # the products' wrapper (their CI runs it)

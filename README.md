@@ -15,7 +15,7 @@ two shared Python modules, the copy tool and the CI workflows of both products a
 | `brand/` | per product (`linumiq-tunnel/`, `caddy-mtls/`): the SVG sources and the rendered app and integration images; the render tools (`brand/README.md`) |
 | `app/` | `integration_api.py`, used inside both apps: the token, the access rules and the discovery announcement of the status endpoint the integrations read; its tests |
 | `integration/companion/` | the common part of both integrations (config flow, coordinator, entities, diagnostics); no tests here: both products' test suites test it, through `HA_SHARED_DIR` before the pin moves (below) |
-| `scripts/sync.sh` | the one implementation of "copy the shared files into a product"; `scripts/tests/` tests it, the products' `scripts/sync-shared.sh`, `scripts/check-workflow-refs.sh` and the publication steps of `app-publish.yml` |
+| `scripts/sync.sh` | the one implementation of "copy the shared files into a product"; `scripts/tests/` tests it, the products' `scripts/sync-shared.sh`, `scripts/check-workflow-refs.sh`, the publication steps of `app-publish.yml` and the version check of `integration-ci.yml` |
 | `scripts/check-workflow-refs.sh` | reads a product's workflow files as YAML (yq) and allows only `./...` and `LinumIQ/ha-shared/.github/workflows/<file>@<pin>` as a job's `uses`; run by `app-ci.yml` |
 | `.github/workflows/` | the reusable workflows the products call (`app-ci.yml`, `app-publish.yml`, `integration-ci.yml`) and this repository's own `ci.yml` |
 
@@ -74,8 +74,9 @@ an app.
    this repository's `main` (or `--update <commit>` a given one), syncs the copies and moves
    every `uses: LinumIQ/ha-shared/...@` line to the same commit. Commit `shared.lock`, the
    workflows and the copies together; the product's CI checks the result.
-4. Release in the product as its own rules say: a changed app file needs a new app version,
-   a changed integration file a new integration release.
+4. Release in the product as its own rules say: a changed copy of either kind needs a new
+   version of the product, which is an app version and a GitHub release with the same
+   number (a product has one version number, see `integration-ci.yml` below).
 
 The products' Dependabot does not move these pins; only `--update` does, so the copies and
 the workflows always come from one commit.
@@ -86,7 +87,7 @@ the workflows always come from one commit.
 |---|---|---|---|
 | `app-ci.yml` | the product's `ci.yml` | `app` (folder), `unit-tests-env` (`NAME=value` lines for the unit tests), `image-tests` (bash run on amd64 after the build, `IMAGE` = the built tag) | `contents: read` |
 | `app-publish.yml` | the product's `publish.yml` | `app`, `ref` (the commit, must be on `main`), `complete` (default `false`, see below), `cosign` (default `true`), `cosign-identity` (default: this workflow, the identity of the signatures), `vendor`, `authors`, `licenses` | `contents: read`, `packages: write`, `id-token: write` |
-| `integration-ci.yml` | the product's `ci.yml` | `domain`, `python-version` (default `3.14`) | `contents: read` |
+| `integration-ci.yml` | the product's `ci.yml` | `domain`, `app` (the app folder, required), `python-version` (default `3.14`) | `contents: read` |
 
 - `app-ci.yml`: hadolint, ShellCheck, yamllint, shared copies in sync and every job-level
   `uses` as GitHub reads it (`scripts/check-workflow-refs.sh` at the pin), the app linter,
@@ -112,7 +113,18 @@ the workflows always come from one commit.
   `tests/requirements.txt` pins; pytest once per Home Assistant release, with
   `tests/requirements.txt` (the current one) and, when it exists,
   `tests/requirements-min.txt` (the oldest one supported); `custom_components/` holds
-  exactly `<domain>`; on a tag `v*` the tag must be `v<manifest version>`.
+  exactly `<domain>`, whose `manifest.json` names that domain; the manifest's version must
+  equal the version of `<app>/config.yaml`, on every push, pull request and tag; on a tag
+  `v*` the tag must be `v<manifest version>`. Together they hold a product to one version
+  number: each version is an app version and the GitHub release `v<version>` that the
+  Marketplace installs as the integration, so the store, the Marketplace and GitHub show the
+  same number. `config.yaml` is read with the `yq` expression of `app-publish.yml`'s step
+  "The version on main now", the manifest with `jq`. Before the two are compared, each must
+  be a string that passes the rule `app-publish.yml` applies before it publishes (an image
+  tag: `[0-9A-Za-z][0-9A-Za-z._-]{0,127}`, not `latest`), checked on the exact value: a
+  number (an unquoted `version: 3.10`, which YAML readers do not read alike), a blank or a
+  line break fails instead of being compared. The inputs are checked before any file is
+  read: `domain` is lowercase letters, digits and `_`, `app` one folder name, neither empty.
 
 hassfest and the HACS action are not here: the Marketplace catalog's reviewers look for them
 in the product repository itself, so each product runs them from its own `validate.yml`.

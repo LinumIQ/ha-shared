@@ -15,8 +15,9 @@ name: CI
 #               lint and format, at the products' ruff version; its tests
 #               are the products' suites (README "integration/")
 #   tools       the self-tests of scripts/sync.sh, of
-#               scripts/check-workflow-refs.sh (with the runner's yq) and of
-#               app-publish.yml's publication steps, against fixtures, a fake
+#               scripts/check-workflow-refs.sh (with the runner's yq), of
+#               app-publish.yml's publication steps and of integration-ci.yml's
+#               version check (with the runner's yq), against fixtures, a fake
 #               curl and a local git repository (scripts/tests/
 #               test-sync-shared.sh tests the products' scripts/sync-shared.sh:
 #               app-ci.yml runs it in each product)
@@ -172,6 +173,9 @@ jobs:
 
       - name: The publication steps of app-publish.yml
         run: bash scripts/tests/test-publish-decision.sh
+
+      - name: The version check of integration-ci.yml
+        run: bash scripts/tests/test-integration-version.sh
 
   brand:
     name: Brand images (render check + colour census)

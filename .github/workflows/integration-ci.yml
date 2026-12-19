@@ -14,9 +14,13 @@ name: Integration CI
 #            (the oldest release the integration supports), each installed
 #            with --require-hashes; the job name says which release
 #   version  custom_components/ holds exactly the folder <domain>, its
-#            manifest.json names that domain, and on a tag v* the tag is
-#            v<manifest version> (the integration is released by a GitHub
-#            release with that tag)
+#            manifest.json names that domain, and its version equals the
+#            version of <app>/config.yaml (a product has one version number
+#            for its app and its integration); both versions must be strings
+#            that pass the version rule of app-publish.yml. On a tag v* the
+#            tag is v<manifest version> (each version is a GitHub release
+#            with that tag, which the Marketplace installs as the
+#            integration). Runs on every event: push, pull request, tag.
 #
 # The caller grants `contents: read`; nothing here writes.
 
@@ -25,6 +29,12 @@ on:
     inputs:
       domain:
         description: The integration's domain (the folder below custom_components/).
+        required: true
+        type: string
+      app:
+        description: >-
+          The product's app folder: the version of <app>/config.yaml must
+          equal the manifest's.
         required: true
         type: string
       python-version:
@@ -139,7 +149,7 @@ jobs:
         run: python -m pytest tests
 
   version:
-    name: Manifest and release tag
+    name: Manifest, app version and release tag
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -149,35 +159,115 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check the manifest and the tag
+      # A product has one version number: the version of <app>/config.yaml
+      # must equal the manifest's. Before they are compared, each must be one
+      # JSON string that passes the version rule app-publish.yml applies before
+      # it publishes (step "Decode and check the values": an image tag,
+      # [0-9A-Za-z][0-9A-Za-z._-]{0,127}, not latest), checked on the exact
+      # value: a number (YAML readers differ on it, and helpers/info refuses
+      # it), a blank or a line break fails here instead of being compared.
+      # config.yaml is read with the yq expression of app-publish.yml's step
+      # "The version on main now". On a tag v* the tag must be v<manifest
+      # version>, so tag, manifest and app agree. The inputs domain and app
+      # are checked before any file is read. A value read from a file is
+      # printed only once it passed its rule, else quoted (@Q, %q), so none
+      # can start a workflow command. scripts/tests/test-integration-version.sh
+      # runs this script.
+      - name: Check the manifest, the app version and the tag
+        id: version
         env:
           DOMAIN: ${{ inputs.domain }}
+          APP: ${{ inputs.app }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           status=0
-          folders="$(find custom_components -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)"
-          if [[ "${folders}" != "${DOMAIN}" ]]; then
-            echo "::error::custom_components/ must hold exactly one folder, ${DOMAIN}; found: ${folders//$'\n'/ }"
+          if [[ ! "${DOMAIN}" =~ ^[a-z0-9][a-z0-9_]*$ ]]; then
+            echo "::error::input domain ${DOMAIN@Q} is not an integration domain" \
+              "(lowercase letters, digits and '_', starting with a letter or digit)"
+            status=1
+          fi
+          if [[ -z "${APP}" ]]; then
+            echo "::error::input app is empty: it names the app folder whose config.yaml carries the version"
+            status=1
+          elif [[ ! "${APP}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+            echo "::error::input app ${APP@Q} is not a folder name of the repository" \
+              "(letters, digits, '-' and '_'; no slash, no leading dot or dash)"
+            status=1
+          fi
+          if ((status != 0)); then
+            exit 1
+          fi
+          # version_ok <JSON text>: one JSON string that passes the version rule.
+          version_ok() {
+            [[ "$1" =~ ^\"[0-9A-Za-z][0-9A-Za-z._-]{0,127}\"$ && "$1" != '"latest"' ]]
+          }
+          # refused <JSON text>: what a value that fails the rule is, quoted.
+          refused() {
+            if [[ "$1" == *$'\n'* ]]; then
+              echo "${1@Q} (as JSON), more than one value"
+            elif [[ "$1" == \"* ]]; then
+              echo "${1@Q} (as JSON), not a version: app-publish.yml publishes only an image tag" \
+                "([0-9A-Za-z][0-9A-Za-z._-]{0,127}, not latest)"
+            else
+              echo "${1@Q} (as JSON), not a string: quote it"
+            fi
+          }
+          mapfile -d '' -t folders < <(find custom_components -mindepth 1 -maxdepth 1 -type d -printf '%f\0' | sort -z)
+          if [[ "${#folders[@]}" != 1 || "${folders[0]}" != "${DOMAIN}" ]]; then
+            echo "::error::custom_components/ must hold exactly one folder, ${DOMAIN};" \
+              "found:$(printf ' %q' "${folders[@]}")"
             status=1
           fi
           manifest="custom_components/${DOMAIN}/manifest.json"
-          if ! jq -e . "${manifest}" >/dev/null; then
-            echo "::error file=${manifest}::not readable as JSON"
+          if ! jq -e -s 'length == 1 and (.[0] | type) == "object"' "${manifest}" >/dev/null; then
+            echo "::error file=${manifest}::not readable as one JSON object"
             exit 1
           fi
-          domain="$(jq -r '.domain // empty' "${manifest}")"
-          version="$(jq -r '.version // empty' "${manifest}")"
-          if [[ "${domain}" != "${DOMAIN}" ]]; then
-            echo "::error file=${manifest}::domain is '${domain}', not '${DOMAIN}'"
+          domain_json="$(jq -c '.domain' "${manifest}")"
+          if [[ "${domain_json}" != "\"${DOMAIN}\"" ]]; then
+            echo "::error file=${manifest}::domain is ${domain_json@Q} (as JSON), not '${DOMAIN}'"
             status=1
           fi
-          if [[ -z "${version}" ]]; then
+          version_json="$(jq -c '.version' "${manifest}")"
+          version=""
+          if [[ "${version_json}" == null || "${version_json}" == '""' ]]; then
             echo "::error file=${manifest}::version is missing"
             status=1
+          elif ! version_ok "${version_json}"; then
+            echo "::error file=${manifest}::version is $(refused "${version_json}")"
+            status=1
+          else
+            version="${version_json:1:-1}"
+            echo "manifest: ${manifest}, version ${version}"
           fi
-          echo "manifest: domain ${domain}, version ${version}"
-          if [[ "${REF_TYPE}" == tag && "${REF_NAME}" == v* ]]; then
+          want="version ${version} in ${manifest}"
+          [[ -n "${version}" ]] || want="the version in ${manifest}"
+          config="${APP}/config.yaml"
+          if [[ ! -f "${config}" ]]; then
+            echo "::error::${config} is missing: the app's version cannot be compared with ${want}"
+            status=1
+          elif ! app_json="$(yq e -N -M '.version' -o=json -I=0 "${config}")"; then
+            echo "::error file=${config}::yq cannot read ${config} (its message is above):" \
+              "the app's version cannot be compared with ${want}"
+            status=1
+          elif [[ -z "${app_json}" || "${app_json}" == null || "${app_json}" == '""' ]]; then
+            echo "::error file=${config}::${config} has no version: it must equal ${want}"
+            status=1
+          elif ! version_ok "${app_json}"; then
+            echo "::error file=${config}::the version in ${config} is $(refused "${app_json}")"
+            status=1
+          else
+            app_version="${app_json:1:-1}"
+            if [[ -n "${version}" && "${app_version}" != "${version}" ]]; then
+              echo "::error file=${config}::version ${app_version} in ${config} differs from ${want}:" \
+                "app and integration carry one version number, raise both together"
+              status=1
+            else
+              echo "app: ${config}, version ${app_version}"
+            fi
+          fi
+          if [[ "${REF_TYPE}" == tag && "${REF_NAME}" == v* && -n "${version}" ]]; then
             if [[ "${REF_NAME}" != "v${version}" ]]; then
               echo "::error file=${manifest}::tag ${REF_NAME} is not v${version}, the version in manifest.json"
               status=1
